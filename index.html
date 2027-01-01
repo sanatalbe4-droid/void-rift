@@ -566,4 +566,783 @@
                     osc.frequency.setValueAtTime(baseFreq, now);
                     osc.frequency.exponentialRampToValueAtTime(baseFreq * 1.35, now + 0.09);
                     gain.gain.setValueAtTime(0.11, now);
-        
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+                    osc.connect(gain);
+                    gain.connect(this.ctx.destination);
+                    osc.start(now);
+                    osc.stop(now + 0.15);
+                }
+
+                playOverdriveStart() {
+                    if (this.muted || !this.ctx) return;
+                    const now = this.ctx.currentTime;
+                    [261.6, 329.6, 392.0, 523.2].forEach((freq, i) => {
+                        const osc = this.ctx.createOscillator();
+                        const gain = this.ctx.createGain();
+                        osc.type = 'sawtooth';
+                        osc.frequency.setValueAtTime(freq, now + i * 0.04);
+                        osc.frequency.exponentialRampToValueAtTime(freq * 1.5, now + 0.45);
+                        gain.gain.setValueAtTime(0.06, now + i * 0.04);
+                        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.55);
+                        osc.connect(gain);
+                        gain.connect(this.ctx.destination);
+                        osc.start(now + i * 0.04);
+                        osc.stop(now + 0.56);
+                    });
+                }
+
+                playShatter() {
+                    if (this.muted || !this.ctx) return;
+                    const now = this.ctx.currentTime;
+                    // Short punchy low-mid burst
+                    const osc = this.ctx.createOscillator();
+                    const gain = this.ctx.createGain();
+                    osc.type = 'square';
+                    osc.frequency.setValueAtTime(190, now);
+                    osc.frequency.exponentialRampToValueAtTime(55, now + 0.12);
+                    gain.gain.setValueAtTime(0.14, now);
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.14);
+                    osc.connect(gain);
+                    gain.connect(this.ctx.destination);
+                    osc.start(now);
+                    osc.stop(now + 0.15);
+                }
+
+                playGameOver() {
+                    if (this.muted || !this.ctx) return;
+                    const now = this.ctx.currentTime;
+                    const osc = this.ctx.createOscillator();
+                    const gain = this.ctx.createGain();
+                    osc.type = 'sawtooth';
+                    osc.frequency.setValueAtTime(180, now);
+                    osc.frequency.exponentialRampToValueAtTime(36, now + 0.55);
+                    gain.gain.setValueAtTime(0.16, now);
+                    gain.gain.exponentialRampToValueAtTime(0.001, now + 0.6);
+                    osc.connect(gain);
+                    gain.connect(this.ctx.destination);
+                    osc.start(now);
+                    osc.stop(now + 0.62);
+                }
+            }
+
+            const audio = new SoundEngine();
+
+            // --- Game State & Configuration ---
+            const STATE = {
+                MENU: 'menu',
+                PLAYING: 'playing',
+                GAMEOVER: 'gameover'
+            };
+
+            let gameState = STATE.MENU;
+            let width = 0, height = 0, dpr = 1;
+
+            // Perspective projection settings
+            let horizonY = 0;
+            let trackBottomWidth = 0;
+            let trackTopWidth = 0;
+
+            // Player state (-1, 0, 1 lanes, smooth interpolation)
+            const player = {
+                targetLane: 0,
+                lanePos: 0,
+                z: 0.90, // normalized depth on track (0 = horizon, 1 = bottom)
+                trail: []
+            };
+
+            // Progression & Scoring
+            let score = 0;
+            let highScore = parseInt(localStorage.getItem('void_rift_best') || '0', 10);
+            let combo = 1;
+            let maxCombo = 1;
+            let comboTimer = 0;
+            let shardsCollected = 0;
+
+            // Overdrive
+            let overdriveCharge = 0; // 0 to 100
+            let overdriveActive = false;
+            let overdriveTimeLeft = 0;
+            const OVERDRIVE_DURATION = 4.0;
+
+            // Speed & Timing
+            let baseSpeed = 0.58; // depth units per second
+            let elapsed = 0;
+            let gridScroll = 0;
+            let spawnTimer = 0;
+            let shakeTime = 0;
+            let shakeMag = 0;
+            let hitStopTimer = 0;
+
+            // Entities
+            let barriers = [];
+            let shards = [];
+            let particles = [];
+            let popups = [];
+            let ambientStars = [];
+
+            startBest.textContent = highScore.toLocaleString();
+
+            // --- Resize & High-DPI Canvas Setup ---
+            function resize() {
+                dpr = Math.min(window.devicePixelRatio || 1, 2);
+                width = window.innerWidth;
+                height = window.innerHeight;
+                canvas.width = Math.floor(width * dpr);
+                canvas.height = Math.floor(height * dpr);
+                ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+                horizonY = height * 0.22;
+                trackBottomWidth = Math.min(width * 0.88, 540);
+                trackTopWidth = trackBottomWidth * 0.16;
+
+                if (ambientStars.length === 0) {
+                    for (let i = 0; i < 42; i++) {
+                        ambientStars.push({
+                            x: Math.random() * width,
+                            y: Math.random() * height,
+                            r: Math.random() * 1.6 + 0.4,
+                            alpha: Math.random() * 0.45 + 0.15,
+                            speed: Math.random() * 14 + 6
+                        });
+                    }
+                }
+            }
+
+            window.addEventListener('resize', resize);
+            resize();
+
+            // --- Coordinate Projection Helper ---
+            // Maps lane (-1..1) and depth z (0..1.15) to screen coordinates
+            function project(lane, z) {
+                // Non-linear perspective curve for rushing speed feel
+                const p = Math.pow(Math.max(0, z), 1.75);
+                const y = horizonY + p * (height - horizonY);
+                const currentW = trackTopWidth + p * (trackBottomWidth - trackTopWidth);
+                const x = (width * 0.5) + (lane * (currentW / 3));
+                const scale = 0.22 + p * 0.95;
+                return { x, y, w: currentW, scale };
+            }
+
+            // --- Game Lifecycle ---
+            function resetGame() {
+                audio.init();
+                score = 0;
+                combo = 1;
+                maxCombo = 1;
+                comboTimer = 0;
+                shardsCollected = 0;
+                overdriveCharge = 0;
+                overdriveActive = false;
+                overdriveTimeLeft = 0;
+                baseSpeed = 0.58;
+                elapsed = 0;
+                spawnTimer = 0.35;
+                shakeTime = 0;
+                hitStopTimer = 0;
+
+                player.targetLane = 0;
+                player.lanePos = 0;
+                player.trail = [];
+
+                barriers = [];
+                shards = [];
+                particles = [];
+                popups = [];
+
+                gameState = STATE.PLAYING;
+                startOverlay.classList.add('hidden');
+                gameOverOverlay.classList.add('hidden');
+                hudTopLeft.classList.remove('hud-hidden');
+                hudBottom.classList.remove('hud-hidden');
+                updateHUD();
+            }
+
+            function triggerGameOver() {
+                gameState = STATE.GAMEOVER;
+                audio.playGameOver();
+                addShake(0.38, 14);
+
+                const p = project(player.lanePos, player.z);
+                spawnBurst(p.x, p.y, '#ff2a55', 28, 260);
+                spawnBurst(p.x, p.y, '#00f0ff', 18, 180);
+
+                if (score > highScore) {
+                    highScore = score;
+                    localStorage.setItem('void_rift_best', String(highScore));
+                }
+
+                startBest.textContent = highScore.toLocaleString();
+                goScore.textContent = score.toLocaleString();
+                goBest.textContent = highScore.toLocaleString();
+                goCombo.textContent = `x${maxCombo}`;
+                goShards.textContent = shardsCollected;
+
+                hudBottom.classList.add('hud-hidden');
+                setTimeout(() => {
+                    if (gameState === STATE.GAMEOVER) {
+                        gameOverOverlay.classList.remove('hidden');
+                    }
+                }, 420);
+            }
+
+            function activateOverdrive() {
+                if (gameState !== STATE.PLAYING) return;
+                if (overdriveCharge < 100 || overdriveActive) return;
+
+                overdriveActive = true;
+                overdriveTimeLeft = OVERDRIVE_DURATION;
+                overdriveCharge = 100;
+                audio.playOverdriveStart();
+                addShake(0.28, 9);
+
+                const p = project(player.lanePos, player.z);
+                spawnBurst(p.x, p.y, '#ffd700', 30, 280);
+                addPopup(p.x, p.y - 36, 'OVERDRIVE!', '#ffd700', 1.35);
+                updateHUD();
+            }
+
+            // --- Spawning Logic ---
+            function spawnPattern() {
+                const lanes = [-1, 0, 1];
+                // Shuffle lanes
+                for (let i = lanes.length - 1; i > 0; i--) {
+                    const j = Math.floor(Math.random() * (i + 1));
+                    [lanes[i], lanes[j]] = [lanes[j], lanes[i]];
+                }
+
+                // Difficulty scales smoothly: more double barriers as time progresses
+                const doubleChance = Math.min(0.62, 0.25 + elapsed * 0.008);
+                const barrierCount = Math.random() < doubleChance ? 2 : 1;
+
+                for (let i = 0; i < barrierCount; i++) {
+                    barriers.push({
+                        lane: lanes[i],
+                        z: 0.01,
+                        shattered: false
+                    });
+                }
+
+                // Risk-reward golden shard line in the safe lane
+                const safeLane = lanes[barrierCount] !== undefined ? lanes[barrierCount] : lanes[2];
+                const shardCount = Math.random() < 0.65 ? 3 : 2;
+                for (let s = 0; s < shardCount; s++) {
+                    shards.push({
+                        lane: safeLane,
+                        z: 0.01 - s * 0.075,
+                        collected: false
+                    });
+                }
+            }
+
+            // --- VFX Helpers ---
+            function addShake(duration, magnitude) {
+                shakeTime = Math.max(shakeTime, duration);
+                shakeMag = Math.max(shakeMag, magnitude);
+            }
+
+            function spawnBurst(x, y, color, count, speed) {
+                for (let i = 0; i < count; i++) {
+                    const angle = Math.random() * Math.PI * 2;
+                    const v = (Math.random() * 0.7 + 0.3) * speed;
+                    particles.push({
+                        x, y,
+                        vx: Math.cos(angle) * v,
+                        vy: Math.sin(angle) * v,
+                        life: 1,
+                        decay: Math.random() * 1.4 + 1.1,
+                        size: Math.random() * 3.8 + 1.8,
+                        color
+                    });
+                }
+            }
+
+            function addPopup(x, y, text, color, scale = 1) {
+                popups.push({
+                    x, y,
+                    text,
+                    color,
+                    life: 1,
+                    scale,
+                    vy: -65
+                });
+            }
+
+            function updateHUD() {
+                scoreVal.textContent = score.toLocaleString();
+                comboBadge.textContent = overdriveActive ? `x${combo} GOLD` : `x${combo}`;
+                comboBadge.classList.toggle('overdrive', overdriveActive);
+
+                const pct = overdriveActive
+                    ? Math.max(0, (overdriveTimeLeft / OVERDRIVE_DURATION) * 100)
+                    : Math.min(100, overdriveCharge);
+
+                overdriveFill.style.width = `${pct}%`;
+                overdrivePct.textContent = overdriveActive
+                    ? `${overdriveTimeLeft.toFixed(1)}s`
+                    : `${Math.floor(pct)}%`;
+
+                overdriveBtn.classList.toggle('ready', !overdriveActive && overdriveCharge >= 100);
+                overdriveBtn.classList.toggle('active', overdriveActive);
+                overdriveLabel.textContent = overdriveActive
+                    ? 'OVERDRIVE ACTIVE'
+                    : overdriveCharge >= 100 ? 'TAP TO UNLEASH' : 'OVERDRIVE';
+            }
+
+            // --- Controls ---
+            function shiftLane(dir) {
+                if (gameState !== STATE.PLAYING) return;
+                const next = Math.max(-1, Math.min(1, player.targetLane + dir));
+                if (next !== player.targetLane) {
+                    player.targetLane = next;
+                    audio.playShift();
+                }
+            }
+
+            window.addEventListener('keydown', (e) => {
+                if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+                    e.preventDefault();
+                    shiftLane(-1);
+                } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+                    e.preventDefault();
+                    shiftLane(1);
+                } else if (e.key === ' ' || e.key === 'ArrowUp' || e.key === 'w' || e.key === 'W') {
+                    e.preventDefault();
+                    if (gameState === STATE.PLAYING) activateOverdrive();
+                } else if (e.key === 'Enter' && gameState !== STATE.PLAYING) {
+                    resetGame();
+                }
+            });
+
+            // Mobile Touch Drag & Double-Tap Overdrive
+            let touchStartX = 0;
+            let lastTapTime = 0;
+
+            canvas.addEventListener('touchstart', (e) => {
+                audio.init();
+                if (gameState !== STATE.PLAYING) return;
+                const touch = e.touches[0];
+                touchStartX = touch.clientX;
+
+                // Double tap to trigger Overdrive
+                const now = performance.now();
+                if (now - lastTapTime < 280) {
+                    activateOverdrive();
+                }
+                lastTapTime = now;
+
+                // Also map direct tap to left/right lane relative to player if not swiping
+                const relX = (touch.clientX - width * 0.5) / (trackBottomWidth * 0.5);
+                if (relX < -0.33) player.targetLane = -1;
+                else if (relX > 0.33) player.targetLane = 1;
+                else player.targetLane = 0;
+            }, { passive: true });
+
+            canvas.addEventListener('touchmove', (e) => {
+                if (gameState !== STATE.PLAYING) return;
+                const touch = e.touches[0];
+                const relX = (touch.clientX - width * 0.5) / (trackBottomWidth * 0.5);
+                let lane = 0;
+                if (relX < -0.32) lane = -1;
+                else if (relX > 0.32) lane = 1;
+
+                if (lane !== player.targetLane) {
+                    player.targetLane = lane;
+                    audio.playShift();
+                }
+            }, { passive: true });
+
+            // Mouse drag fallback on desktop
+            let isPointerDown = false;
+            canvas.addEventListener('mousedown', (e) => {
+                audio.init();
+                isPointerDown = true;
+                if (gameState !== STATE.PLAYING) return;
+                const relX = (e.clientX - width * 0.5) / (trackBottomWidth * 0.5);
+                if (relX < -0.32) shiftLane(player.targetLane > -1 ? -1 : 0);
+                else if (relX > 0.32) shiftLane(player.targetLane < 1 ? 1 : 0);
+            });
+            window.addEventListener('mouseup', () => { isPointerDown = false; });
+
+            playBtn.addEventListener('click', resetGame);
+            retryBtn.addEventListener('click', resetGame);
+            overdriveBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                activateOverdrive();
+            });
+            muteBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                audio.init();
+                audio.toggleMute();
+            });
+
+            // --- Main Update Loop ---
+            function update(dt) {
+                // Brief impact freeze-frame
+                if (hitStopTimer > 0) {
+                    hitStopTimer -= dt;
+                    return;
+                }
+
+                // Ambient background drift
+                for (const s of ambientStars) {
+                    s.y += s.speed * dt * (overdriveActive ? 2.4 : 1);
+                    if (s.y > height) {
+                        s.y = -4;
+                        s.x = Math.random() * width;
+                    }
+                }
+
+                if (shakeTime > 0) {
+                    shakeTime -= dt;
+                }
+
+                const currentSpeed = (gameState === STATE.PLAYING)
+                    ? (baseSpeed + Math.min(0.68, elapsed * 0.014)) * (overdriveActive ? 1.55 : 1)
+                    : 0.28;
+
+                gridScroll = (gridScroll + currentSpeed * dt * 1.4) % 1;
+
+                // Update particles
+                for (let i = particles.length - 1; i >= 0; i--) {
+                    const pt = particles[i];
+                    pt.x += pt.vx * dt;
+                    pt.y += pt.vy * dt;
+                    pt.vx *= 0.96;
+                    pt.vy *= 0.96;
+                    pt.life -= pt.decay * dt;
+                    if (pt.life <= 0) particles.splice(i, 1);
+                }
+
+                // Update floating popups
+                for (let i = popups.length - 1; i >= 0; i--) {
+                    const pop = popups[i];
+                    pop.y += pop.vy * dt;
+                    pop.life -= dt * 1.45;
+                    if (pop.life <= 0) popups.splice(i, 1);
+                }
+
+                if (gameState !== STATE.PLAYING) return;
+
+                elapsed += dt;
+
+                // Passive distance score
+                score += Math.floor(dt * 40 * combo * (overdriveActive ? 2 : 1));
+
+                // Smooth player lane glide
+                player.lanePos += (player.targetLane - player.lanePos) * Math.min(1, dt * 18);
+
+                // Player particle trail
+                const pScreen = project(player.lanePos, player.z);
+                player.trail.unshift({ x: pScreen.x, y: pScreen.y, alpha: 1 });
+                if (player.trail.length > 14) player.trail.pop();
+                for (const t of player.trail) t.alpha *= 0.88;
+
+                // Combo decay timer
+                if (combo > 1 && !overdriveActive) {
+                    comboTimer -= dt;
+                    if (comboTimer <= 0) {
+                        combo = Math.max(1, combo - 1);
+                        comboTimer = 2.6;
+                    }
+                }
+
+                // Overdrive timer
+                if (overdriveActive) {
+                    overdriveTimeLeft -= dt;
+                    if (overdriveTimeLeft <= 0) {
+                        overdriveActive = false;
+                        overdriveCharge = 0;
+                    }
+                }
+
+                // Spawner
+                spawnTimer -= dt;
+                if (spawnTimer <= 0) {
+                    spawnPattern();
+                    const minInterval = 0.58;
+                    const baseInterval = Math.max(minInterval, 1.28 - elapsed * 0.012);
+                    spawnTimer = overdriveActive ? baseInterval * 0.72 : baseInterval;
+                }
+
+                // Update Shards
+                for (let i = shards.length - 1; i >= 0; i--) {
+                    const s = shards[i];
+                    s.z += currentSpeed * dt;
+
+                    if (!s.collected && s.z >= 0.82 && s.z <= 0.98) {
+                        if (Math.abs(player.lanePos - s.lane) < 0.48) {
+                            s.collected = true;
+                            shardsCollected++;
+                            combo = Math.min(8, combo + 1);
+                            maxCombo = Math.max(maxCombo, combo);
+                            comboTimer = 3.2;
+
+                            const pts = 100 * combo * (overdriveActive ? 2 : 1);
+                            score += pts;
+                            if (!overdriveActive) {
+                                overdriveCharge = Math.min(100, overdriveCharge + 9);
+                            }
+
+                            audio.playShard(combo);
+                            const sp = project(s.lane, s.z);
+                            spawnBurst(sp.x, sp.y, '#ffd700', 10, 140);
+                            addPopup(sp.x, sp.y - 18, `+${pts}`, '#ffd700', 0.95);
+                        }
+                    }
+
+                    if (s.collected || s.z > 1.18) shards.splice(i, 1);
+                }
+
+                // Update Barriers
+                for (let i = barriers.length - 1; i >= 0; i--) {
+                    const b = barriers[i];
+                    b.z += currentSpeed * dt;
+
+                    if (!b.shattered && b.z >= 0.84 && b.z <= 0.96) {
+                        if (Math.abs(player.lanePos - b.lane) < 0.44) {
+                            if (overdriveActive) {
+                                // Shatter on impact for bonus!
+                                b.shattered = true;
+                                const bonus = 250 * combo;
+                                score += bonus;
+                                audio.playShatter();
+                                hitStopTimer = 0.032;
+                                addShake(0.18, 9);
+
+                                const bp = project(b.lane, b.z);
+                                spawnBurst(bp.x, bp.y, '#ffd700', 18, 220);
+                                spawnBurst(bp.x, bp.y, '#ff2a55', 14, 190);
+                                addPopup(bp.x, bp.y - 26, `SHATTER +${bonus}`, '#ffd700', 1.15);
+                            } else {
+                                triggerGameOver();
+                                break;
+                            }
+                        }
+                    }
+
+                    if (b.shattered || b.z > 1.18) barriers.splice(i, 1);
+                }
+
+                updateHUD();
+            }
+
+            // --- Main Render Loop ---
+            function draw() {
+                ctx.save();
+
+                // Apply micro screen shake
+                if (shakeTime > 0) {
+                    const sx = (Math.random() - 0.5) * shakeMag * 2;
+                    const sy = (Math.random() - 0.5) * shakeMag * 2;
+                    ctx.translate(sx, sy);
+                }
+
+                // Pitch-black background
+                ctx.fillStyle = overdriveActive ? '#0c0904' : '#050508';
+                ctx.fillRect(0, 0, width, height);
+
+                // Horizon Glow
+                const glowColor = overdriveActive ? 'rgba(255, 215, 0, 0.24)' : 'rgba(0, 240, 255, 0.18)';
+                const grad = ctx.createRadialGradient(width * 0.5, horizonY, 10, width * 0.5, horizonY, width * 0.55);
+                grad.addColorStop(0, glowColor);
+                grad.addColorStop(1, 'transparent');
+                ctx.fillStyle = grad;
+                ctx.fillRect(0, 0, width, height);
+
+                // Ambient Particles
+                for (const s of ambientStars) {
+                    ctx.fillStyle = overdriveActive
+                        ? `rgba(255, 215, 0, ${s.alpha})`
+                        : `rgba(0, 240, 255, ${s.alpha})`;
+                    ctx.beginPath();
+                    ctx.arc(s.x, s.y, s.r, 0, Math.PI * 2);
+                    ctx.fill();
+                }
+
+                // Perspective Track Grid
+                const lineColor = overdriveActive ? 'rgba(255, 215, 0, 0.28)' : 'rgba(0, 240, 255, 0.20)';
+                ctx.strokeStyle = lineColor;
+                ctx.lineWidth = 1.5;
+
+                // Longitudinal lane rails
+                [-1.5, -0.5, 0.5, 1.5].forEach((rail) => {
+                    const top = project(rail, 0);
+                    const bot = project(rail, 1.05);
+                    ctx.beginPath();
+                    ctx.moveTo(top.x, top.y);
+                    ctx.lineTo(bot.x, bot.y);
+                    ctx.stroke();
+                });
+
+                // Scrolling horizontal depth lines
+                const rings = 10;
+                for (let i = 0; i < rings; i++) {
+                    const z = ((i / rings) + gridScroll * (1 / rings));
+                    const left = project(-1.5, z);
+                    const right = project(1.5, z);
+                    ctx.strokeStyle = overdriveActive
+                        ? `rgba(255, 215, 0, ${0.06 + z * 0.25})`
+                        : `rgba(0, 240, 255, ${0.05 + z * 0.2})`;
+                    ctx.beginPath();
+                    ctx.moveTo(left.x, left.y);
+                    ctx.lineTo(right.x, right.y);
+                    ctx.stroke();
+                }
+
+                // Draw Golden Energy Shards
+                for (const s of shards) {
+                    if (s.z < 0 || s.collected) continue;
+                    const p = project(s.lane, s.z);
+                    const r = 13 * p.scale;
+
+                    ctx.save();
+                    ctx.translate(p.x, p.y);
+                    ctx.rotate(elapsed * 3.5 + s.z * 4);
+                    ctx.shadowBlur = 16;
+                    ctx.shadowColor = '#ffd700';
+                    ctx.fillStyle = '#ffd700';
+                    ctx.beginPath();
+                    ctx.moveTo(0, -r * 1.25);
+                    ctx.lineTo(r * 0.85, 0);
+                    ctx.lineTo(0, r * 1.25);
+                    ctx.lineTo(-r * 0.85, 0);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    ctx.fillStyle = '#fff9cc';
+                    ctx.beginPath();
+                    ctx.arc(0, 0, r * 0.35, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.restore();
+                }
+
+                // Draw Crimson/Obsidian Barriers (back-to-front sorting naturally via z)
+                for (const b of barriers) {
+                    if (b.z < 0 || b.shattered) continue;
+                    const p = project(b.lane, b.z);
+                    const bw = (p.w / 3) * 0.82;
+                    const bh = 36 * p.scale;
+
+                    ctx.save();
+                    ctx.shadowBlur = overdriveActive ? 14 : 18;
+                    ctx.shadowColor = overdriveActive ? '#ffd700' : '#ff2a55';
+
+                    // Obsidian body
+                    ctx.fillStyle = '#14080c';
+                    ctx.strokeStyle = overdriveActive ? '#ffd700' : '#ff2a55';
+                    ctx.lineWidth = Math.max(1.5, 2.8 * p.scale);
+
+                    const rx = p.x - bw * 0.5;
+                    const ry = p.y - bh * 0.85;
+                    ctx.beginPath();
+                    ctx.roundRect(rx, ry, bw, bh, 6 * p.scale);
+                    ctx.fill();
+                    ctx.stroke();
+
+                    // Inner telegraph chevron line
+                    ctx.strokeStyle = 'rgba(255, 42, 85, 0.75)';
+                    ctx.lineWidth = Math.max(1, 2 * p.scale);
+                    ctx.beginPath();
+                    ctx.moveTo(rx + bw * 0.2, ry + bh * 0.5);
+                    ctx.lineTo(rx + bw * 0.8, ry + bh * 0.5);
+                    ctx.stroke();
+                    ctx.restore();
+                }
+
+                // Draw Player Energy Orb/Dart & Trail
+                if (gameState !== STATE.GAMEOVER) {
+                    const accent = overdriveActive ? '#ffd700' : '#00f0ff';
+
+                    // Trail
+                    for (let i = player.trail.length - 1; i >= 0; i--) {
+                        const t = player.trail[i];
+                        const tr = (1 - i / player.trail.length) * 14;
+                        ctx.fillStyle = overdriveActive
+                            ? `rgba(255, 215, 0, ${t.alpha * 0.35})`
+                            : `rgba(0, 240, 255, ${t.alpha * 0.32})`;
+                        ctx.beginPath();
+                        ctx.arc(t.x, t.y + i * 2.5, tr, 0, Math.PI * 2);
+                        ctx.fill();
+                    }
+
+                    // Player Dart
+                    const p = project(player.lanePos, player.z);
+                    ctx.save();
+                    ctx.translate(p.x, p.y);
+                    // Subtle bank tilt during lane transitions
+                    const tilt = (player.targetLane - player.lanePos) * 0.38;
+                    ctx.rotate(tilt);
+
+                    ctx.shadowBlur = 24;
+                    ctx.shadowColor = accent;
+                    ctx.fillStyle = accent;
+
+                    ctx.beginPath();
+                    ctx.moveTo(0, -24);
+                    ctx.lineTo(19, 14);
+                    ctx.lineTo(0, 6);
+                    ctx.lineTo(-19, 14);
+                    ctx.closePath();
+                    ctx.fill();
+
+                    // Hot white core
+                    ctx.fillStyle = '#ffffff';
+                    ctx.beginPath();
+                    ctx.moveTo(0, -14);
+                    ctx.lineTo(8, 7);
+                    ctx.lineTo(0, 3);
+                    ctx.lineTo(-8, 7);
+                    ctx.closePath();
+                    ctx.fill();
+                    ctx.restore();
+                }
+
+                // Draw Burst Particles
+                for (const pt of particles) {
+                    ctx.save();
+                    ctx.globalAlpha = Math.max(0, pt.life);
+                    ctx.fillStyle = pt.color;
+                    ctx.shadowBlur = 10;
+                    ctx.shadowColor = pt.color;
+                    ctx.beginPath();
+                    ctx.arc(pt.x, pt.y, pt.size, 0, Math.PI * 2);
+                    ctx.fill();
+                    ctx.restore();
+                }
+
+                // Draw Floating Score Popups
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                for (const pop of popups) {
+                    ctx.save();
+                    ctx.globalAlpha = Math.max(0, pop.life);
+                    ctx.font = `900 ${Math.round(18 * pop.scale)}px Orbitron, sans-serif`;
+                    ctx.fillStyle = pop.color;
+                    ctx.shadowBlur = 12;
+                    ctx.shadowColor = pop.color;
+                    ctx.fillText(pop.text, pop.x, pop.y);
+                    ctx.restore();
+                }
+
+                ctx.restore();
+            }
+
+            // --- RAF Loop ---
+            let lastTime = performance.now();
+            function loop(now) {
+                const dt = Math.min(0.05, (now - lastTime) / 1000);
+                lastTime = now;
+                update(dt);
+                draw();
+                requestAnimationFrame(loop);
+            }
+
+            window.onload = function () {
+                resize();
+                requestAnimationFrame(loop);
+            };
+        })();
+    </script>
+</body>
+</html>
+```
